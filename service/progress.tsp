@@ -153,7 +153,9 @@ interface Progress {
     Idempotently mark one page as reached by the authenticated student in their
     current ACTIVE experiment. The page determines the course. Only the target
     page is marked; earlier pages are not changed. Replays preserve the original
-    reachedAt timestamp and return the current complete course progress. Returns
+    reachedAt timestamp and return the current complete course progress. On the first
+    reach of an enabled peer discussion page by an assigned group member, commit
+    one member.reached event with the progress change. Replays emit no event. Returns
     404 when no current experiment or page exists, and 403 when the page is not
     accessible through an assigned, published course.
     """)
@@ -180,7 +182,9 @@ interface Progress {
     Idempotently and irreversibly mark one page as completed by the authenticated
     student in their current ACTIVE experiment. The page determines the course.
     If the page has not been reached, it is marked reached at the same server
-    timestamp. This operation does not validate page blocks or answers. Replays
+    timestamp and produces the same first-reach peer discussion event as explicit
+    reach under the same conditions. Concurrent completion and reach emit it once.
+    This operation does not validate page blocks or answers. Replays
     preserve the original timestamps and return the current complete course
     progress. Returns 404 when no current experiment or page exists, and 403 when
     the page is not accessible through an assigned, published course.
