@@ -118,3 +118,102 @@ node scripts/verify-material-editor-contract.mjs http://127.0.0.1:4018
 ```
 
 Checks cover six new and 38 affected existing successes/auth/idempotency/error media types, English API entry points, privacy, origin/main compatibility and positive/negative JSON Schema cases. Prism selects declared 422 for schema failures on operations that provide it; backend malformed requests or missing headers still follow the documented 400 contract. Backend integration tests must verify reference graphs, actual authorization, atomic transactions, permanent locks, image limits and real SciLLM behavior.
+
+# Peer Discussion API v1
+
+Peer discussion gives the students in one experiment group a separate conversation on each enabled material page. All routes below use the `access_token` session cookie. In the tables, `P` stands for `/api/experiments/{experimentId}/peer-chat`.
+
+## Researcher setup and group management
+
+EXPERIMENTER and ADMIN use the existing experiment create and update operations. For example, these fields can accompany the required grading fields in `configuration`:
+
+```json
+{
+  "peerChatEnabled": true,
+  "peerChatGroupSize": 2,
+  "peerChatIdentityMode": "PSEUDONYM"
+}
+```
+
+New and legacy experiments default to disabled, groups of two, and pseudonyms. A full experiment PUT preserves each omitted peer setting. For each discussion page, set `presentation.peerChatEnabled: true` and `presentation.chatEnabled: false` in the material editor. An omitted page flag defaults to false. Enabling both modes fails the entire editor save with `422 INVALID_PRESENTATION`. A course containing only peer discussions can publish without selecting an LLM preset.
+
+| Method and route | Result |
+| --- | --- |
+| GET `P/groups` | `200` with all groups, real member identities, and unassigned participants |
+| POST `P/groups/randomize` | `200` with the complete replacement roster |
+| POST `P/groups` | `201` with the empty group created from e.g. `{"name":"Lab partners"}` |
+| PUT `P/groups/{groupId}/members/{userId}` | `204` after assignment or move, including a repeated assignment |
+| DELETE `P/groups/{groupId}` | `204` after deletion and release of all members into the unassigned pool |
+
+Roster writes require enabled discussion and DRAFT or SCHEDULED before first activation. Randomization replaces manual edits, shuffles participants, and distributes the remainder evenly among the full groups. Seven students with a target of two form groups of two, two and three. A smaller nonempty cohort forms one group. New participants stay unassigned until placed manually or included in a new randomization. Disabling discussion suspends group writes and student access. Re-enabling it restores the prepared roster.
+
+Activation and roster edits share one transaction boundary. Activation with peer discussion enabled returns `409 ASSIGNMENT_CONFLICT` if anyone is unassigned or any group contains fewer than two students. The first successful activation freezes membership and identity settings. A later participant addition receives no room. Removal revokes active participant access and preserves original membership for historical reads and exports. Rolling the status back retains the freeze.
+
+## Student room, reach and unread workflows
+
+| Method and route | Result |
+| --- | --- |
+| GET `/api/me/peer-chat/experiments` | Paginated COMPLETED and ARCHIVED experiments accessible to the original member |
+| GET `P/me/rooms` | Room labels, per-room and experiment-wide unread flags, and a snapshot event cursor |
+| GET `P/me/rooms/{pageId}` | Roster, unread count, write permission, latest 50 messages and a matching event cursor |
+| GET `P/me/rooms/{pageId}/messages` | Newest batch or older messages using `cursor` and `limit` (1–100, default 50) |
+| POST `P/me/rooms/{pageId}/messages` | `201` with the committed message, its server timestamp and caller-specific sender projection |
+| PUT `P/me/rooms/{pageId}/read-position` | `204` after advancing through the supplied `messageId` |
+| GET `P/me/events` | ACTIVE-only SSE stream. Optional `pageId` selects the room currently being viewed |
+
+The server derives the student's group from the session and experiment. It checks experiment state, membership, the course assignment and the page flag on every relevant operation and during event delivery. During ACTIVE the caller must also be a current participant. The history index uses original membership in COMPLETED and ARCHIVED, so students can reopen the discussion by course and page title even when the course player is unavailable. DRAFT and SCHEDULED grant no student room access. The historical view can update the student's private read position. Messages remain immutable.
+
+On page entry during ACTIVE, call `PUT /api/progress/me/pages/{pageId}/reach`. Setting `reachedAt` for the first time, either via reach or completion, commits exactly one arrival event for an eligible group member. The roster exposes only `reachedThisPage` for progress. Display “尚未做到這一頁” while false. Recipients viewing the page can show a localized arrival notification when it becomes true.
+
+Keep “本對話會被老師／研究者查看” visible in the room. Apply the same identity projection to send responses, history, rosters and events. In REAL_NAME mode, `displayName` comes from `users.name`. In PSEUDONYM mode, each group member has a stable alias such as “組員 A” across that group's pages. Use `isSelf` to label the caller's messages “我”. Student payloads only expose group-scoped member IDs.
+
+Send `{"content":"How did you get that result?"}` during ACTIVE. The limit is 1,000 Unicode code points, including whitespace. Empty and whitespace-only input returns `400`. The bucket for each student and room starts with five tokens and replenishes one every two seconds up to capacity. A sixth immediate send returns `429` with an integer `Retry-After` in seconds. Display “傳送太快，請稍候”. Completion or archival makes sending return `409`.
+
+Opening a room or receiving a push keeps the read position unchanged. After displaying messages, PUT the last viewed message ID. The server advances by room commit order and counts only later messages from other members. Repeated or older acknowledgments succeed. Updates are private to the caller. The open room displays the count. The navigation bar uses `hasUnread` to show a dot.
+
+## Initial subscription, replay and page changes
+
+1. On a discussion page, open the room and render its snapshot. The latest messages, roster, unread count and `eventCursor` reflect one committed position. For earlier messages, follow `messages.nextCursor` until null. Each batch is in ascending room commit order and the continuation moves toward older history.
+2. Subscribe to `P/me/events?pageId={pageId}&after={eventCursor}`. On other pages, start from the room index cursor and omit `pageId`. The navigation subscription receives only the caller's unread flag. A selected room also receives `message.created`, `member.reached` for other members, and its current unread count on `unread.changed`.
+3. Process unnamed SSE frames in order. The wire `id` is an opaque durable cursor. Each emitted data frame has a distinct resumable position, even if one transaction produces multiple frames. Merge history, POST responses, and pushed messages by `messageId`. A navigation event looks like this on the wire:
+
+   ```text
+   id: event-104
+   data: {"type":"unread.changed","hasUnread":true}
+
+   ```
+
+4. On reconnect, use `Last-Event-ID` from the last processed frame. It takes precedence over the initial `after` query. The server replays all eligible events strictly after that position and continues live without a gap. On a page change, close the previous subscription, fetch a fresh destination snapshot, then open a new subscription from its cursor. A malformed, foreign or future cursor returns `400`.
+5. On leaving ACTIVE, the server closes the stream. Refresh the room or historic index for the final state, including any messages committed before completion. Single-instance v1 requires durable event positions and message history across process restarts. Cross-instance live fan-out is outside the v1 deployment contract.
+
+## Researcher monitoring and exports
+
+| Method and route | Result |
+| --- | --- |
+| GET `P/groups/{groupId}/rooms` | Enabled pages for the selected group, including empty rooms |
+| GET `P/groups/{groupId}/rooms/{pageId}/messages` | Cursor-paginated messages with the sender's account ID and real name |
+| GET `P/export` | All messages in one COMPLETED or ARCHIVED experiment |
+
+EXPERIMENTER and ADMIN can browse and refresh rooms during ACTIVE, COMPLETED or ARCHIVED. Refresh the newest history page to see new messages. The export endpoint negotiates `application/json` (default) or `text/csv` through `Accept`. An unsupported representation returns `406`. Earlier experiment states return `409`. Errors use `application/problem+json`.
+
+Both formats contain one row per message in ascending `created_at`, then `message_id` order. The JSON body is an array. The UTF-8 CSV uses the following header, preserves line breaks in quoted fields, and doubles embedded quotes. An empty export returns an empty JSON array or the CSV header alone.
+
+```csv
+message_id,experiment_id,group_id,group_name,course_id,page_id,page_title,sender_user_id,sender_name,content,created_at
+```
+
+Export the sender's account ID and real name in either identity mode. The timestamp is server-assigned ISO 8601 with a timezone. The researcher handles any de-identification.
+
+## Peer discussion verification
+
+Run `pnpm run check:peer-chat` and `pnpm run check:materials`. With the local Prism mock running as described above, run `node scripts/verify-peer-chat-contract.mjs http://127.0.0.1:4018`. The schema and mock checks cover the wire contract. Backend integration acceptance also requires the following scenarios.
+
+| Scenario | Expected observation |
+| --- | --- |
+| Activation races a move, participant addition, or configuration update | Activation validates exactly the roster it freezes. An invalid roster returns 409. A later move or settings change cannot alter the frozen record, even after a status rollback. |
+| Another group or experiment supplies a page, cursor, or read-position message ID | No message, arrival, count or account identity crosses the boundary. A student cannot use the researcher endpoints. A disabled page yields no room or events. |
+| Explicit reach, completion-first, and repeated or simultaneous calls | One durable first arrival reaches other members viewing this room. Later visits emit none. A refresh shows the same reached flag. |
+| One student sends six messages immediately, then waits two seconds | Five sends succeed, the sixth returns 429, and one further send succeeds after refill. Other rooms and other students have independent buckets. |
+| A message commits between room load and subscription, or while disconnected across a server restart | Replay joins the live feed in order. Each committed message appears once after merging by ID. Navigation receives only the unread change. |
+| Two tabs acknowledge newer and older messages in reverse order | The private read position moves forward. The count excludes the caller's own sends and other students receive no read receipt. |
+| A completed experiment is archived | Original members can find and read their discussions. Sends and live subscriptions return 409. Staff can download matching JSON and CSV records, including multiline and quoted text, under real identities. |

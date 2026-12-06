@@ -39,8 +39,8 @@ enum CorrectAnswerReleaseMode {
   NEVER: "NEVER",
 }
 
-@doc("Experiment-specific retry, grading, score, explanation, and correct-answer release settings. Every field is required.")
-model ExperimentConfiguration {
+@doc("Required retry, grading, score, explanation, and correct-answer release settings.")
+model GradingConfiguration {
   @doc("Maximum total attempts. Must be 1 when allowRetry is false and at least 2 when allowRetry is true.")
   @minValue(1)
   maxAttempts: int32;
@@ -59,6 +59,40 @@ model ExperimentConfiguration {
 
   @doc("Controls when correct answers are released. This does not control score or explanation visibility.")
   correctAnswerReleaseMode: CorrectAnswerReleaseMode;
+}
+
+/** Participant identity shown to other members of the same group. */
+enum PeerChatIdentityMode {
+  REAL_NAME: "REAL_NAME",
+  PSEUDONYM: "PSEUDONYM",
+}
+
+@minValue(2)
+@doc("Target number of students in a randomly formed group. A group may be larger to accommodate the remainder.")
+scalar PeerChatGroupSize extends int32;
+
+/** Effective settings for the whole experiment. These defaults also apply to legacy stored configurations. */
+model PeerChatSettings {
+  peerChatEnabled: boolean = false;
+  peerChatGroupSize: PeerChatGroupSize = 2;
+  peerChatIdentityMode: PeerChatIdentityMode = PeerChatIdentityMode.PSEUDONYM;
+}
+
+/** Experiment configuration returned to clients, including effective peer discussion settings. */
+model ExperimentConfiguration extends GradingConfiguration {
+  ...PeerChatSettings;
+}
+
+/** On creation, omitted peer discussion settings take their defaults. */
+model CreateExperimentConfiguration extends GradingConfiguration {
+  ...OptionalProperties<PeerChatSettings>;
+}
+
+/** On update, each omitted peer discussion field retains its stored value. */
+model UpdateExperimentConfiguration extends GradingConfiguration {
+  peerChatEnabled?: boolean;
+  peerChatGroupSize?: PeerChatGroupSize;
+  peerChatIdentityMode?: PeerChatIdentityMode;
 }
 
 model Experiment {
@@ -143,10 +177,10 @@ model CreateExperimentRequest {
   scheduledStartAt: utcDateTime;
 
   scheduledEndAt: utcDateTime;
-  configuration: ExperimentConfiguration;
+  configuration: CreateExperimentConfiguration;
 }
 
-/** Fully replaces an experiment's editable metadata, schedule, and configuration. */
+/** Replaces editable metadata, schedule and grading settings. Omitted peer discussion settings are preserved. */
 model UpdateExperimentRequest {
   @minLength(1)
   @maxLength(200)
@@ -159,7 +193,7 @@ model UpdateExperimentRequest {
   scheduledStartAt: utcDateTime;
 
   scheduledEndAt: utcDateTime;
-  configuration: ExperimentConfiguration;
+  configuration: UpdateExperimentConfiguration;
 }
 
 model UpdateExperimentStatusRequest {
@@ -244,7 +278,7 @@ interface Experiments {
       }
     | ProblemDetail;
 
-  @doc("Create a DRAFT experiment. Requires EXPERIMENTER or ADMIN.")
+  @doc("Create a DRAFT experiment. Requires EXPERIMENTER or ADMIN. Omitted peer discussion settings default to disabled, a group size of two and pseudonyms.")
   @post
   @useAuth(SciEdu.Auth.SessionCookieAuth)
   create(@body body: CreateExperimentRequest):
@@ -252,19 +286,10 @@ interface Experiments {
         @statusCode statusCode: 201;
         @body body: ExperimentDetail;
       }
-    | {
-        @statusCode statusCode: 400;
-        @body error: ProblemDetail;
-      }
-    | {
-        @statusCode statusCode: 401;
-        @body error: Unauthorized;
-      }
-    | {
-        @statusCode statusCode: 403;
-        @body error: Forbidden;
-      }
-    | ProblemDetail;
+    | SciEdu.Materials.BadRequest
+    | SciEdu.Materials.Unauthenticated
+    | SciEdu.Materials.Denied
+    | SciEdu.Materials.InternalError;
 
   @doc("Return the authenticated student's ACTIVE experiment whose schedule contains the current time, together with its PUBLISHED courses.")
   @get
@@ -306,32 +331,19 @@ interface Experiments {
     | ExperimentNotFoundResponse
     | ProblemDetail;
 
-  @doc("Fully update experiment metadata, schedule, and configuration without changing its status. Requires EXPERIMENTER or ADMIN.")
+  @doc("Update experiment metadata, schedule and configuration. Requires EXPERIMENTER or ADMIN. Omitted peer discussion fields retain their stored values. Changes to those settings require DRAFT or SCHEDULED before first activation, otherwise return 409. Disabling peer discussion preserves the prepared roster for re-enabling.")
   @put
   @route("/{id}")
   @useAuth(SciEdu.Auth.SessionCookieAuth)
-  update(@path id: uuid, @body body: UpdateExperimentRequest):
-    | {
-        @statusCode statusCode: 200;
-        @body body: ExperimentDetail;
-      }
-    | {
-        @statusCode statusCode: 400;
-        @body error: ProblemDetail;
-      }
-    | {
-        @statusCode statusCode: 401;
-        @body error: Unauthorized;
-      }
-    | {
-        @statusCode statusCode: 403;
-        @body error: Forbidden;
-      }
-    | ExperimentNotFoundResponse
-    | ExperimentConflictResponse
-    | ProblemDetail;
+  update(@path id: uuid, @body body: UpdateExperimentRequest): {
+    @statusCode statusCode: 200;
+    @body body: ExperimentDetail;
+  } | SciEdu.Materials.ReadErrors | SciEdu.Materials.StandardErrorResponse<
+    409,
+    Conflict
+  >;
 
-  @doc("Update experiment status and freeze course usage.\n\nRequires ADMIN or EXPERIMENTER. On the first transition to ACTIVE, persist irreversible activation evidence and permanently freeze the referenced course content and preset in the same transaction, before any student visit. Completion, archival or status rollback never unlocks them. Coordinate activation, document writes and replacement using experiment locks followed by Course locks in ID order. Preset removal or catalog downtime must not block activation or trigger fallback. Existing schedule checks, request body and 200 ExperimentDetail remain unchanged; internal lock timestamps are not public.")
+  @doc("Update experiment status and freeze course usage.\n\nRequires ADMIN or EXPERIMENTER. On the first transition to ACTIVE, persist irreversible activation evidence and permanently freeze the referenced course content and preset in the same transaction, before any student visit. Serialize activation with participant, group and configuration changes. When peer discussion is enabled, return 409 ASSIGNMENT_CONFLICT if any participant is unassigned or any group has fewer than two members. Freeze the validated roster, identity mode and settings on success. Completion, archival or status rollback never unlocks them. Coordinate activation, document writes and replacement using experiment locks followed by Course locks in ID order. Preset removal or catalog downtime must not block activation or trigger fallback. Existing schedule checks, request body and 200 ExperimentDetail remain unchanged; internal lock timestamps are not public.")
   @put
   @route("/{id}/status")
   @useAuth(SciEdu.Auth.SessionCookieAuth)
@@ -372,7 +384,7 @@ interface Experiments {
     | ExperimentNotFoundResponse
     | ProblemDetail;
 
-  @doc("Add participants. The batch is atomic and fails with 409 without creating any assignments if a participant has an overlapping experiment or any assignment conflicts. Requires EXPERIMENTER or ADMIN.")
+  @doc("Add participants. Students added after grouping stay unassigned. After first activation, additions never alter the frozen peer roster or grant a room. The batch is atomic and fails with 409 without creating any assignments if a participant has an overlapping experiment or any assignment conflicts. Requires EXPERIMENTER or ADMIN.")
   @post
   @route("/{id}/participants")
   @useAuth(SciEdu.Auth.SessionCookieAuth)
@@ -400,7 +412,7 @@ interface Experiments {
     | ExperimentConflictResponse
     | ProblemDetail;
 
-  @doc("Remove a participant from an experiment. Requires EXPERIMENTER or ADMIN.")
+  @doc("Remove a participant from an experiment. Before first activation, remove their prepared peer assignment in the same transaction. After activation preserve historical membership and research records. Requires EXPERIMENTER or ADMIN.")
   @delete
   @route("/{id}/participants/{userId}")
   @useAuth(SciEdu.Auth.SessionCookieAuth)

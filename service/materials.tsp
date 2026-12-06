@@ -304,7 +304,6 @@ model PagePresentationBase {
   preview?: boolean;
 
   @maxLength(200) previewLabel?: string;
-  chatEnabled: boolean;
 
   @doc("null inherits the course defaults. An object completely overrides greeting/suggestions; an empty suggestions array disables suggestions instead of falling back.")
   chatOverride: ChatOverride | null;
@@ -312,15 +311,34 @@ model PagePresentationBase {
   @doc("Deduplicated TEXT resource IDs used only as context, not visible body content. Authorization and FK checks still apply.")
   @maxItems(100)
   contextTextIds: uuid[];
-}
-model PagePresentation extends PagePresentationBase {
+
   layout: PageLayout;
 
   @doc("Exactly one reading-group first, followed by at most one answer-reference and then zero or more questions. Only an empty DRAFT page may temporarily have no nodes. The server validates order, cardinality and the three-question row limit; violations return 422 INVALID_TEMPLATE.")
   @maxItems(1000)
   nodes: PageNode[];
+}
 
+/** Page with the LLM chat enabled. Legacy documents may omit peerChatEnabled. */
+model LlmChatPagePresentation {
+  ...PagePresentationBase;
+  chatEnabled: true;
+  peerChatEnabled?: false = false;
   ...Record<never>;
+}
+
+/** Page with optional peer discussion. Omission keeps discussion disabled. */
+model NonLlmPagePresentation {
+  ...PagePresentationBase;
+  chatEnabled: false;
+  peerChatEnabled?: boolean = false;
+  ...Record<never>;
+}
+
+/** The LLM and peer discussion modes are mutually exclusive. Enabling both returns 422 INVALID_PRESENTATION on editor save. */
+union PagePresentation {
+  LlmChatPagePresentation,
+  NonLlmPagePresentation,
 }
 
 model BlockInputBase {
@@ -943,7 +961,7 @@ interface Editor {
     | TooLarge
     | InvalidDocument;
 
-  @doc("Atomically save a complete course document.\n\nPermissions: ADMIN or EXPERIMENTER. Check durable usage evidence rather than only the current experiment status.\nRequest: required Idempotency-Key and expectedRevision. Replace metadata, pages, blocks, ordering and presentation together. Arrays define order. Reject read-only fields, incomplete nodes and fake resource IDs. Limits: 5 MiB JSON, 500 pages, and per page 1,000 blocks, 1,000 total nodes including children, 100 contextTextIds.\nResponse: 200 EditorDocument with revision advanced once. A published course may be edited in place only while every referencing experiment has never started; enforce publication completeness and retain PUBLISHED. Formally used or history-unconfirmed courses return 409 and must be copied.\nTransaction: authorize, replay successful keys, lock/check revision, validate references/resources/whitelists/preset, then commit document and successful result together. Roll back all writes on failure. Reject duplicate UUIDs, cross-course/page ID reuse and reuse after deletion. Removing/reordering referenced pages or questions must fix references in the same snapshot; targets must be preceding-page QUESTION blocks.\nPreset: omission preserves the selection. First or changed selections require catalog validation. An unchanged removed or unverifiable selection may be saved with warnings; missing new choices return 422, unavailable verification 503, with no document writes.\nErrors: 400, 401/403/404, 409 revision/editability/key conflict, 413, 422 document/reference/template (including INVALID_TEMPLATE when row exceeds three questions), 503 catalog, 500. Identify business failures by type. Successful-key replay returns the original 200 even after revision/state changes.")
+  @doc("Atomically save a complete course document.\n\nPermissions: ADMIN or EXPERIMENTER. Check durable usage evidence rather than only the current experiment status.\nRequest: required Idempotency-Key and expectedRevision. Replace metadata, pages, blocks, ordering and presentation together. Arrays define order. Reject read-only fields, incomplete nodes and fake resource IDs. Enabling both chatEnabled and peerChatEnabled on a page returns 422 INVALID_PRESENTATION. Limits: 5 MiB JSON, 500 pages, and per page 1,000 blocks, 1,000 total nodes including children, 100 contextTextIds.\nResponse: 200 EditorDocument with revision advanced once. A published course may be edited in place only while every referencing experiment has never started; enforce publication completeness and retain PUBLISHED. Formally used or history-unconfirmed courses return 409 and must be copied.\nTransaction: authorize, replay successful keys, lock/check revision, validate references/resources/whitelists/preset, then commit document and successful result together. Roll back all writes on failure. Reject duplicate UUIDs, cross-course/page ID reuse and reuse after deletion. Removing/reordering referenced pages or questions must fix references in the same snapshot; targets must be preceding-page QUESTION blocks.\nPreset: omission preserves the selection. First or changed selections require catalog validation. An unchanged removed or unverifiable selection may be saved with warnings; missing new choices return 422, unavailable verification 503, with no document writes.\nErrors: 400, 401/403/404, 409 revision/editability/key conflict, 413, 422 document/reference/template (including INVALID_TEMPLATE when row exceeds three questions), 503 catalog, 500. Identify business failures by type. Successful-key replay returns the original 200 even after revision/state changes.")
   @put
   @route("/editor")
   save(@path id: uuid, ...IdempotencyHeader, @body body: SaveDocumentRequest): {
